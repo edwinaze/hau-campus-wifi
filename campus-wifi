@@ -1,0 +1,219 @@
+#!/usr/bin/python3
+"""河南农业大学校园网自动登录（macOS）。"""
+import argparse
+import ctypes as C
+import getpass
+from ipaddress import IPv4Address, IPv4Network
+import json
+import os
+from pathlib import Path
+import plistlib
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlencode, urlsplit
+
+LABEL = 'local.hau.campus-wifi'
+HOME = Path.home()
+INSTALLED = HOME / 'Library/Application Support' / LABEL / 'campus-wifi'
+PLIST = HOME / 'Library/LaunchAgents' / (LABEL + '.plist')
+DOMAIN = 'gui/' + str(os.getuid())
+SERVICE = LABEL.encode()
+CHECK_INTERVAL = 5
+
+
+def run(args, **kw):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=25, **kw)
+
+
+def wifi():
+    ports = run(['/usr/sbin/networksetup', '-listallhardwareports']).stdout.decode()
+    match = re.search(r'Hardware Port: (?:Wi-Fi|AirPort)\nDevice: (\w+)', ports)
+    if not match:
+        return '', ''
+    dev = match[1]
+    summary = run(['/usr/sbin/ipconfig', 'getsummary', dev]).stdout.decode()
+    name = re.search(r'^\s*SSID\s*:\s*(.+?)\s*$', summary, re.M)
+    if name:
+        return dev, name[1]
+    status = run(['/usr/sbin/networksetup', '-getairportnetwork', dev]).stdout.decode().strip()
+    prefix = 'Current Wi-Fi Network: '
+    return dev, status[len(prefix):] if status.startswith(prefix) else ''
+
+
+def campus_addresses(dev, host):
+    source = run(['/usr/sbin/ipconfig', 'getifaddr', dev]).stdout.decode().strip()
+    servers = run(['/usr/sbin/ipconfig', 'getoption', dev, 'domain_name_server']).stdout.decode()
+    for server in servers.replace(',', ' ').split():
+        if not source:
+            break
+        result = run(['/usr/bin/dig', '-b', source, '@' + server, '+tcp', '+short',
+                      '+time=2', '+tries=1', host, 'A'])
+        addresses = []
+        for line in result.stdout.decode().splitlines():
+            try:
+                addr = IPv4Address(line.strip())
+            except ValueError:
+                continue
+            if addr not in IPv4Network('198.18.0.0/15'):
+                addresses.append(str(addr))
+        if addresses:
+            return addresses
+    # Verified portal address from the campus HAR. TLS still checks the hostname.
+    return ['172.16.4.12'] if host == 'aaa.hau.edu.cn' else []
+
+
+def fetch(dev, url, fields=None):
+    args = ['/usr/bin/curl', '-q', '--silent', '--fail', '--noproxy', '*',
+            '--interface', dev, '--connect-timeout', '4', '--max-time', '8',
+            '--max-filesize', '131072']
+    host = urlsplit(url).hostname
+    addresses = campus_addresses(dev, host)
+    if addresses:
+        args += ['--resolve', host + ':443:' + ','.join(addresses)]
+    data = None
+    if fields is not None:
+        args += ['--referer', 'https://aaa.hau.edu.cn/', '--get', '--data-binary', '@-']
+        data = urlencode(fields).encode()
+    result = run(args + [url], input=data)
+    return result.stdout if result.returncode == 0 else b''
+
+
+def online(dev):
+    body = fetch(dev, 'https://captive.apple.com/hotspot-detect.html')
+    if re.search(br'<body>\s*Success\s*</body>', body, re.I):
+        return True
+    return fetch(dev, 'https://www.msftconnecttest.com/connecttest.txt').strip() == b'Microsoft Connect Test'
+
+
+def login(dev, ssid, account, password):
+    if wifi() != (dev, ssid):
+        return False
+    raw = fetch(dev, 'https://aaa.hau.edu.cn/drcom/login', dict(
+        callback='dr1003', DDDDD=account, upass=password, R1='0', R2='', R3='0',
+        R6='0', v6ip='', para='00', terminal_type='1', lang='zh', jsVersion='4.1.3',
+        v=str(random.randrange(1000, 10000)), **{'0MKKey': '123456'}))
+    parsed = re.fullmatch(rb'\s*dr1003\s*\((.*)\)\s*;?\s*', raw, re.S)
+    if parsed:
+        try:
+            reply = json.loads(parsed[1])
+            return isinstance(reply, dict) and str(reply.get('result')) == '1'
+        except (ValueError, UnicodeError):
+            pass
+    return False
+
+
+def keychain(ssid, credentials=None):
+    sec = C.CDLL('/System/Library/Frameworks/Security.framework/Security')
+    cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    name = ssid.encode()
+    size, data, item = C.c_uint32(), C.c_void_p(), C.c_void_p()
+    key = [None, len(SERVICE), SERVICE, len(name), name]
+    rc = sec.SecKeychainFindGenericPassword(*key, C.byref(size), C.byref(data), C.byref(item))
+    try:
+        if credentials is None:
+            if rc == -25300:
+                return None
+            if rc == 0:
+                return json.loads(C.string_at(data, size.value))
+        else:
+            blob = json.dumps(credentials).encode()
+            if rc == -25300:
+                rc = sec.SecKeychainAddGenericPassword(*key, len(blob), blob, None)
+            elif rc == 0:
+                rc = sec.SecKeychainItemModifyAttributesAndData(item, None, len(blob), blob)
+            if rc == 0:
+                return
+        raise RuntimeError(f'钥匙串操作失败（{rc}）')
+    finally:
+        if data:
+            sec.SecKeychainItemFreeContent(None, data)
+        if item:
+            cf.CFRelease(item)
+
+
+def monitor(ssid):
+    delay = 15
+    while True:
+        try:
+            dev, current = wifi()
+            if current != ssid or online(dev):
+                delay = 15
+                time.sleep(CHECK_INTERVAL)
+                continue
+            creds = keychain(ssid)
+            if creds and login(dev, ssid, *creds):
+                delay = 15
+                time.sleep(CHECK_INTERVAL)
+                continue
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(delay)
+        delay = min(300, delay * 2)
+
+
+def ctl(*args):
+    return run(['/bin/launchctl', *args]).returncode
+
+
+def atomic_write(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(content)
+        os.fchmod(f.fileno(), mode)
+    os.replace(f.name, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['login', 'run', 'start', 'stop', 'status'])
+    parser.add_argument('--ssid', default='hgjsj', help='精确匹配的 Wi-Fi 名称')
+    args = parser.parse_args()
+    ssid = args.ssid
+    target = DOMAIN + '/' + LABEL
+    if args.action == 'status':
+        dev, current = wifi()
+        print('Wi-Fi 接口', dev or '未知', '| SSID', current or '无法读取',
+              '| 后台服务', '已加载' if ctl('print', target) == 0 else '未加载')
+    elif args.action == 'stop':
+        if ctl('print', target) == 0 and ctl('bootout', target):
+            raise RuntimeError('停止后台服务失败')
+        PLIST.unlink(missing_ok=True)
+        print('后台服务已停止，已取消随用户登录启动。')
+    elif args.action == 'login':
+        dev, current = wifi()
+        if current != ssid:
+            raise RuntimeError('当前 SSID 无法读取或与指定名称不符，请检查 Wi-Fi 和定位权限。')
+        account = input('校园网账号：').strip()
+        password = getpass.getpass('密码：')
+        if not account or not password or not login(dev, ssid, account, password):
+            raise RuntimeError('未收到认证成功响应，请检查凭据、网关连通性和代理分流设置。')
+        keychain(ssid, [account, password])
+        print('认证成功，凭据已保存到登录钥匙串。')
+    elif args.action == 'run':
+        monitor(ssid)
+    else:
+        if not keychain(ssid):
+            raise RuntimeError('请先运行 login 完成首次认证。')
+        spec = dict(Label=LABEL, ProgramArguments=[str(INSTALLED), 'run', '--ssid', ssid],
+                    RunAtLoad=True, KeepAlive=True, ThrottleInterval=30)
+        if ctl('print', target) == 0 and ctl('bootout', target):
+            raise RuntimeError('无法重新加载已有服务')
+        atomic_write(INSTALLED, Path(__file__).read_bytes(), 0o700)
+        atomic_write(PLIST, plistlib.dumps(spec), 0o600)
+        if ctl('bootstrap', DOMAIN, str(PLIST)) or ctl('print', target):
+            raise RuntimeError('launchd 加载失败，请在已登录的 macOS 用户终端运行。')
+        print('后台服务已加载，将随用户登录启动。')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit(130)

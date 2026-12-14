@@ -2,6 +2,7 @@
 """河南农业大学校园网自动登录（macOS）。"""
 import argparse
 import ctypes as C
+import fcntl
 import getpass
 from ipaddress import IPv4Address, IPv4Network
 import json
@@ -23,6 +24,7 @@ PLIST = HOME / 'Library/LaunchAgents' / (LABEL + '.plist')
 DOMAIN = 'gui/' + str(os.getuid())
 SERVICE = LABEL.encode()
 CHECK_INTERVAL = 5
+CONFIG = INSTALLED.with_name('wifi.json')
 
 
 def run(args, **kw):
@@ -136,10 +138,11 @@ def keychain(ssid, credentials=None):
             cf.CFRelease(item)
 
 
-def monitor(ssid):
+def monitor(override):
     delay = 15
     while True:
         try:
+            ssid = override or read_config()['default']
             dev, current = wifi()
             if current != ssid or online(dev):
                 delay = 15
@@ -168,12 +171,61 @@ def atomic_write(path, content, mode):
     os.replace(f.name, path)
 
 
+def valid_ssid(value):
+    if not value.strip() or len(value.encode()) > 32 or not value.isprintable():
+        raise argparse.ArgumentTypeError('Wi-Fi 名称须为 1 到 32 字节的可打印文本')
+    return value
+
+
+def read_config():
+    try:
+        config = json.loads(CONFIG.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {'default': 'hgjsj', 'names': ['hgjsj']}
+    except ValueError as error:
+        raise RuntimeError(f'无法解析 Wi-Fi 配置 {CONFIG}') from error
+    if not (isinstance(config, dict) and isinstance(config.get('names'), list)
+            and all(isinstance(name, str) for name in config['names'])
+            and config.get('default') in config['names']):
+        raise RuntimeError(f'Wi-Fi 配置格式错误 {CONFIG}')
+    return config
+
+
+def remember(name, make_default=False):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIG.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        config = read_config()
+        if name not in config['names']:
+            config['names'].append(name)
+        if make_default:
+            config['default'] = name
+        atomic_write(CONFIG, json.dumps(config, ensure_ascii=False, indent=2).encode(), 0o600)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['login', 'run', 'start', 'stop', 'status'])
-    parser.add_argument('--ssid', default='hgjsj', help='精确匹配的 Wi-Fi 名称')
+    actions = parser.add_subparsers(dest='action', required=True)
+    for action in ('login', 'run', 'start', 'stop', 'status'):
+        command = actions.add_parser(action)
+        command.add_argument('--ssid', type=valid_ssid, help='覆盖当前默认 Wi-Fi 名称')
+    settings = actions.add_parser('wifi', help='管理本地 Wi-Fi 名称')
+    commands = settings.add_subparsers(dest='setting', required=True)
+    commands.add_parser('list', help='列出已保存名称和默认值')
+    for action, help_text in [('add', '保存名称'), ('default', '保存名称并设为默认')]:
+        commands.add_parser(action, help=help_text).add_argument('name', type=valid_ssid)
     args = parser.parse_args()
-    ssid = args.ssid
+    if args.action == 'wifi':
+        if args.setting == 'list':
+            config = read_config()
+            for name in config['names']:
+                print(name, '（默认）' if name == config['default'] else '')
+        else:
+            remember(args.name, args.setting == 'default')
+            print('已设为默认' if args.setting == 'default' else '已保存', args.name)
+        return
+
+    ssid = args.ssid or (read_config()['default'] if args.action in ('login', 'start') else None)
     target = DOMAIN + '/' + LABEL
     if args.action == 'status':
         dev, current = wifi()
@@ -193,13 +245,18 @@ def main():
         if not account or not password or not login(dev, ssid, account, password):
             raise RuntimeError('未收到认证成功响应，请检查凭据、网关连通性和代理分流设置。')
         keychain(ssid, [account, password])
+        remember(ssid)
         print('认证成功，凭据已保存到登录钥匙串。')
     elif args.action == 'run':
-        monitor(ssid)
+        monitor(args.ssid)
     else:
         if not keychain(ssid):
             raise RuntimeError('请先运行 login 完成首次认证。')
-        spec = dict(Label=LABEL, ProgramArguments=[str(INSTALLED), 'run', '--ssid', ssid],
+        arguments = [str(INSTALLED), 'run']
+        if args.ssid:
+            remember(ssid)
+            arguments.extend(['--ssid', ssid])
+        spec = dict(Label=LABEL, ProgramArguments=arguments,
                     RunAtLoad=True, KeepAlive=True, ThrottleInterval=30)
         if ctl('print', target) == 0 and ctl('bootout', target):
             raise RuntimeError('无法重新加载已有服务')

@@ -13,7 +13,7 @@ cd hau-campus-wifi
 ./campus-wifi start
 ```
 
-首次登录按提示输入校园网账号和密码。网关确认认证成功后，程序会把凭据保存到当前用户的 macOS 登录钥匙串。若校园 Wi-Fi 使用其他名称，请在 login 和 start 命令末尾分别添加 `--ssid '你的 Wi-Fi 名称'`。
+首次登录按提示输入校园网账号和密码。网关确认认证成功后，程序会把凭据保存到当前用户的 macOS 登录钥匙串。凭据按 Wi-Fi 名称分别保存，首次使用新名称时需在对应网络运行 `login`。
 
 ```sh
 ./campus-wifi status
@@ -21,6 +21,19 @@ cd hau-campus-wifi
 ```
 
 start 会安装用户级 launchd 服务，关闭终端后仍可运行，下次登录 macOS 时自动启动。stop 会停止服务并取消自启动。更新源码后再次运行 start 即可加载新版。
+
+## 配置 Wi-Fi 名称
+
+首次使用时默认名称为 `hgjsj`。下列命令支持中文和带空格的名称。
+
+```sh
+./campus-wifi wifi add '校园 Wi-Fi'      # 保存备用名称
+./campus-wifi wifi list                 # 查看历史名称和当前默认值
+./campus-wifi wifi default '校园 Wi-Fi'  # 新增或选中已有名称，设为默认
+./campus-wifi wifi default hgjsj        # 切回原名称
+```
+
+名称和默认值保存在当前用户的 `~/Library/Application Support/local.hau.campus-wifi/wifi.json`。无参数的 `login`、`run` 和 `start` 使用当前默认名称。通过 `start` 启动的服务会在下一轮检查时读取最新默认值。显式使用 `start --ssid '名称'` 会将该服务固定到指定网络，再执行一次 `start` 可恢复跟随默认值。
 
 ## 检测与代理
 
